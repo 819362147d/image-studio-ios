@@ -2,6 +2,7 @@ import SwiftUI
 import Photos
 
 enum Backend: String, CaseIterable, Identifiable {
+    case cloud = "云端·全球"
     case forge = "Forge / WebUI"
     case comfy = "ComfyUI"
     var id: String { rawValue }
@@ -16,6 +17,7 @@ struct GenParams {
     var steps: Int
     var cfg: Double
     var seed: Int
+    var cloudModel: String = "flux"
 }
 
 enum StudioError: LocalizedError {
@@ -33,7 +35,7 @@ enum StudioError: LocalizedError {
 
 @MainActor
 final class Studio: ObservableObject {
-    @Published var backend: Backend = Backend(rawValue: UserDefaults.standard.string(forKey: "backend") ?? "") ?? .forge {
+    @Published var backend: Backend = Backend(rawValue: UserDefaults.standard.string(forKey: "backend") ?? "") ?? .cloud {
         didSet { UserDefaults.standard.set(backend.rawValue, forKey: "backend") }
     }
     @Published var baseURL: String = UserDefaults.standard.string(forKey: "baseURL") ?? "http://192.168.1.10:7860" {
@@ -62,6 +64,7 @@ final class Studio: ObservableObject {
     }
 
     func testConnection() async {
+        if backend == .cloud { status = "云端模式不需要服务器，直接去制图页生成 ✅"; return }
         busy = true; defer { busy = false }
         do {
             let base = try root()
@@ -75,9 +78,14 @@ final class Studio: ObservableObject {
     }
 
     func generate(_ p: GenParams) async {
-        busy = true; status = "生成中…（SDXL 一般 20–60 秒）"; defer { busy = false }
+        busy = true; status = backend == .cloud ? "云端生成中…（一般 10–60 秒）" : "生成中…（SDXL 一般 20–60 秒）"; defer { busy = false }
         do {
-            let img = try await (backend == .forge ? forgeGenerate(p) : comfyGenerate(p))
+            let img: UIImage
+            switch backend {
+            case .cloud: img = try await cloudGenerate(p)
+            case .forge: img = try await forgeGenerate(p)
+            case .comfy: img = try await comfyGenerate(p)
+            }
             result = img
             saveToHistory(img)
             status = "完成 ✅ \(Int(img.size.width))×\(Int(img.size.height))"
@@ -97,6 +105,32 @@ final class Studio: ObservableObject {
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw StudioError.decode }
         return obj
+    }
+
+    private func cloudGenerate(_ p: GenParams) async throws -> UIImage {
+        var lastError: Error = StudioError.decode
+        for model in [p.cloudModel, p.cloudModel == "flux" ? "turbo" : "flux"] {
+            do { return try await pollinations(p, model: model) }
+            catch { lastError = error }
+        }
+        throw lastError
+    }
+
+    private func pollinations(_ p: GenParams, model: String) async throws -> UIImage {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let enc = p.prompt.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        let neg = p.negative.isEmpty ? "" : " Negative prompt: \(p.negative)"
+        let encNeg = neg.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        let urlStr = "https://image.pollinations.ai/prompt/\(enc)\(encNeg)?width=\(p.width)&height=\(p.height)&seed=\(p.seed)&model=\(model)&nologo=true"
+        guard let url = URL(string: urlStr) else { throw StudioError.badURL }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 240
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { throw StudioError.http(code) }
+        guard let img = UIImage(data: data) else { throw StudioError.decode }
+        return img
     }
 
     private func forgeGenerate(_ p: GenParams) async throws -> UIImage {
@@ -202,6 +236,7 @@ struct GenerateView: View {
     @State private var prompt = ""
     @State private var negative = "lowres, bad anatomy, bad hands, text, watermark, blurry"
     @State private var model = Studio.presetModels[0]
+    @State private var cloudModel = "flux"
     @State private var sizeIdx = 1
     @State private var steps: Double = 25
     @State private var cfg: Double = 6
@@ -222,23 +257,33 @@ struct GenerateView: View {
                     Text("负面提示词").font(.headline)
                     TextEditor(text: $negative).frame(height: 54)
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(.gray.opacity(0.4)))
-                    Text("底模（点右侧换预设，也可直接改成你服务器上的文件名）").font(.headline)
-                    HStack {
-                        TextField("checkpoint 文件名", text: $model).textFieldStyle(.roundedBorder)
-                        Menu {
-                            ForEach(Studio.presetModels, id: \.self) { m in Button(m) { model = m } }
-                        } label: { Image(systemName: "list.bullet") }
+                    if studio.backend == .cloud {
+                        Text("云端模型（全球直连，免 Key 免服务器）").font(.headline)
+                        Picker("云端模型", selection: $cloudModel) {
+                            Text("flux（质量优先）").tag("flux")
+                            Text("turbo（速度优先）").tag("turbo")
+                        }.pickerStyle(.segmented)
+                    } else {
+                        Text("底模（点右侧换预设，也可直接改成你服务器上的文件名）").font(.headline)
+                        HStack {
+                            TextField("checkpoint 文件名", text: $model).textFieldStyle(.roundedBorder)
+                            Menu {
+                                ForEach(Studio.presetModels, id: \.self) { m in Button(m) { model = m } }
+                            } label: { Image(systemName: "list.bullet") }
+                        }
                     }
                     Picker("尺寸", selection: $sizeIdx) {
                         ForEach(sizes.indices, id: \.self) { Text(sizes[$0].0).tag($0) }
                     }.pickerStyle(.segmented)
-                    HStack { Text("步数 \(Int(steps))"); Slider(value: $steps, in: 5...60, step: 1) }
-                    HStack { Text("CFG \(cfg, specifier: "%.1f")"); Slider(value: $cfg, in: 1...15, step: 0.5) }
+                    if studio.backend != .cloud {
+                        HStack { Text("步数 \(Int(steps))"); Slider(value: $steps, in: 5...60, step: 1) }
+                        HStack { Text("CFG \(cfg, specifier: "%.1f")"); Slider(value: $cfg, in: 1...15, step: 0.5) }
+                    }
                     Button {
                         let s = sizes[sizeIdx]
                         let p = GenParams(prompt: prompt, negative: negative, model: model,
                                           width: s.1, height: s.2, steps: Int(steps), cfg: cfg,
-                                          seed: Int.random(in: 0...999_999_999))
+                                          seed: Int.random(in: 0...999_999_999), cloudModel: cloudModel)
                         Task { await studio.generate(p) }
                     } label: {
                         HStack { if studio.busy { ProgressView() }; Text(studio.busy ? "生成中…" : "生成图片") }
@@ -307,7 +352,9 @@ struct SettingsView: View {
                 Section("服务器地址") {
                     TextField("http://192.168.1.10:7860", text: $studio.baseURL)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Text(studio.backend == .forge
+                    Text(studio.backend == .cloud
+                         ? "云端·全球模式不需要服务器地址，装上就能在任何网络出图（Pollinations，免 Key）"
+                         : studio.backend == .forge
                          ? "Forge / A1111 WebUI：启动时带 --api，默认端口 7860"
                          : "ComfyUI：默认端口 8188，地址填 http://主机:8188")
                         .font(.footnote).foregroundStyle(.secondary)

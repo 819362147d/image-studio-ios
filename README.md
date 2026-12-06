@@ -1,7 +1,8 @@
-# AI制图（iOS / IPA）
+# AI制图（iOS / IPA）— v1.1 全局版
 
-原生 SwiftUI 制图客户端（L3 原生应用）：手机只做遥控，出图在你自己的
-GPU 服务器上跑。按 paipiange/uncensored-nsfw-ai-zh 导航站的推荐选型：
+原生 SwiftUI 制图客户端（L3 原生应用）。v1.1 起内置云端·全球后端
+（Pollinations，免 Key、免服务器、任何网络可出图，flux / turbo 两档），
+装上即用；同时保留本地 GPU 服务器遥控模式。按 paipiange/uncensored-nsfw-ai-zh 导航站的推荐选型：
 
 - 后端二选一：Forge Neo / A1111 WebUI（`--api`，默认 7860）或 ComfyUI（默认 8188）
 - 底模预设参考：Lustify SDXL、Juggernaut XL Ragnarok、RealVisXL V5、
